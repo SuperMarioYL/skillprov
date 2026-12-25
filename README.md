@@ -9,7 +9,7 @@
 
 **生成内容清单、签名与 SBOM，验证文件完整性，并找出静态扫描中未声明的能力。**
 
-`v0.9.0` · `Go 1.24+` · [Apache-2.0](LICENSE)
+`v0.10.0` · `Go 1.24+` · [Apache-2.0](LICENSE)
 
 [Website](https://skillprov.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -119,6 +119,8 @@ v0.7 收紧三处已验证的缺口：主机白名单比对覆盖 socket 连接�
 v0.8 收紧两处已验证的缺口：主机白名单比对覆盖 Python `http.client` 构造器（`HTTPConnection("host", 443)`、`HTTPSConnection(...)`，含 from-import 后的裸调用），改用该 API 不再能绕过；SKILL.md frontmatter 的 YAML 解析错误不再被静默吞掉——此前格式错误的 frontmatter 会被解析成空声明，生成的清单失真并误导后续拒绝信息，现在以一行明确的错误退出。
 
 v0.9 收紧四处已验证的扫描器缺口：`$HOME`、`$PATH` 等 shell 内置变量不再被当作未声明的 env 能力，只读 `$HOME` 的 env:false Skill 不再被误拒；代码行中的 `|` 与 URL 字面量不再产生幽灵 exec 命令，Python/JS 的 `flags = a | b`、`url = "https://..."` 不再误拒有限 exec 白名单；markdown 围栏只在裸分隔符行关闭，块内以分隔符加语言名开头的行不再提前结束围栏而隐藏后续代码；相对路径与 `~` 根路径的 shell 重定向现在记录为 fs-write，声明 fs-write:false 却写文件的 Skill 不再通过。
+
+v0.10 收紧八处已验证的扫描器、写入与验证缺口：shell 中 `&&`、`||`、`;` 及控制关键字之后串联的外部命令现在会被记录为 exec（含 `if true; then ...; fi` 与 `git ... && curl ...`），`exec:false` 的 Skill 不再通过；URL userinfo（`https://api.github.com@evil.attacker/x`）之后的真实 authority 主机被提取，主机白名单不再能被允许前缀绕过；以反斜杠结尾的换行续行 shell 命令合并为一条逻辑命令，跨行的无协议主机同样被捕获；`SKILL.md` frontmatter 只打开未闭合时返回明确错误，不再静默丢失声明并跳过所有代码；manifest、SBOM、bundle 与密钥文件改为临时文件加原子重命名写入，`skillprov manifest` 先暂存清单与 SBOM 再统一替换，失败时保留原有已签名产物；内容摘要与能力扫描跳过 `.git`/`.hg`/`.svn` 元数据；组合式 verify Action 对仅含空白字符的 `skill-dirs` 失败关闭；`verify --no-color` 不再输出反向显示 ANSI 转义。
 
 - 公钥随 bundle 提供，当前验证不自动建立发布者身份信任；签名有效不代表 Skill 安全。
 - 这是静态启发式检查，不是运行时沙箱；PASS 不能证明未检测到的行为不存在。

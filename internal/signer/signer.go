@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/SuperMarioYL/skillprov/internal/manifest"
 )
 
 // small encoding helpers, named to keep the signing/verify code readable.
@@ -76,11 +78,11 @@ func generateKey(keyPath string) (ed25519.PrivateKey, error) {
 		}
 	}
 	privPEM := pem.EncodeToMemory(&pem.Block{Type: privPEMType, Bytes: priv})
-	if err := os.WriteFile(keyPath, privPEM, 0o600); err != nil {
+	if err := manifest.WriteFileAtomic(keyPath, privPEM, 0o600); err != nil {
 		return nil, err
 	}
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: pubPEMType, Bytes: pub})
-	if err := os.WriteFile(keyPath+".pub", pubPEM, 0o644); err != nil {
+	if err := manifest.WriteFileAtomic(keyPath+".pub", pubPEM, 0o644); err != nil {
 		return nil, err
 	}
 	return priv, nil
@@ -99,13 +101,15 @@ func Sign(priv ed25519.PrivateKey, payload []byte) *Bundle {
 	}
 }
 
-// Write serializes the bundle to bundle.sig in dir.
+// Write serializes the bundle atomically to bundle.sig in dir. A failed write
+// leaves any previously valid bundle byte-identical (v0.10,
+// fix-atomic-artifact-writes).
 func (b *Bundle) Write(dir string) error {
 	out, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, BundleFile), append(out, '\n'), 0o644)
+	return manifest.WriteFileAtomic(filepath.Join(dir, BundleFile), append(out, '\n'), 0o644)
 }
 
 // LoadBundle reads bundle.sig from dir.

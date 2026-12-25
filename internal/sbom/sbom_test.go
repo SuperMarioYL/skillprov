@@ -1,6 +1,7 @@
 package sbom
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -70,5 +71,53 @@ func TestSBOMWriteValidJSON(t *testing.T) {
 	}
 	if doc["bomFormat"] != "CycloneDX" {
 		t.Errorf("round-tripped bomFormat = %v", doc["bomFormat"])
+	}
+}
+
+// v0.10 fix-atomic-artifact-writes: BOM.Write replaces the file atomically,
+// leaves no temp file behind, and preserves the prior SBOM when the directory
+// cannot be written.
+func TestSBOMWriteAtomic(t *testing.T) {
+	dir := t.TempDir()
+	bom := Build("s", "0.1.0", "dev", map[string]string{"a": "0badc0de"})
+	if err := bom.Write(dir, "sbom.cdx.json"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	target := filepath.Join(dir, "sbom.cdx.json")
+	original, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sbom.cdx.json" {
+		t.Errorf("write left extra temp files behind: %v", entries)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if err := Build("s", "0.1.0", "dev", map[string]string{"a": "new"}).Write(dir, "sbom.cdx.json"); err == nil {
+		t.Fatalf("write into read-only directory unexpectedly succeeded")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("existing SBOM changed on failed write")
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "sbom.cdx.json" {
+		t.Errorf("failed write left extra files behind: %v", entries)
 	}
 }

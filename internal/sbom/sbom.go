@@ -9,10 +9,11 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"time"
+
+	"github.com/SuperMarioYL/skillprov/internal/manifest"
 )
 
 // BOM is the top-level CycloneDX document.
@@ -98,13 +99,23 @@ func Build(skillName, skillVersion, toolVersion string, fileDigests map[string]s
 	}
 }
 
-// Write serializes the BOM to sbom.cdx.json in dir.
-func (b *BOM) Write(dir, filename string) error {
+// Bytes returns the indented JSON encoding Write emits, with a trailing newline.
+func (b *BOM) Bytes() ([]byte, error) {
 	out, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, '\n'), nil
+}
+
+// Write serializes the BOM atomically to filename in dir. A failed write leaves
+// any previously valid SBOM byte-identical (v0.10, fix-atomic-artifact-writes).
+func (b *BOM) Write(dir, filename string) error {
+	out, err := b.Bytes()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, filename), append(out, '\n'), 0o644)
+	return manifest.WriteFileAtomic(filepath.Join(dir, filename), out, 0o644)
 }
 
 // uuid4 returns a random RFC-4122 v4 UUID string. Used for the BOM serial number.

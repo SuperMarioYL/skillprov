@@ -1,5 +1,5 @@
 {
-  "version": "0.9.0",
+  "version": "0.10.0",
   "scope": "Real manifest generation, local Ed25519 signing and static capability verification on temporary copies of shipped fixtures. Fixture shell scripts are never executed; this is not runtime sandboxing.",
   "inputs": [
     {

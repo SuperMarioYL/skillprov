@@ -10,10 +10,11 @@ import (
 
 // ANSI colors. Kept tiny and local; no dependency just to colorize two words.
 const (
-	colReset = "\033[0m"
-	colGreen = "\033[1;32m"
-	colRed   = "\033[1;31m"
-	colDim   = "\033[2m"
+	colReset   = "\033[0m"
+	colGreen   = "\033[1;32m"
+	colRed     = "\033[1;31m"
+	colDim     = "\033[2m"
+	colReverse = "\033[7m"
 )
 
 // VerifyCmd implements `skillprov verify <skill-dir>`. It exits non-zero (1) on
@@ -35,9 +36,9 @@ func VerifyCmd() *cobra.Command {
 				return err
 			}
 
-			green, red, dim, reset := colGreen, colRed, colDim, colReset
+			green, red, dim, reset, reverse := colGreen, colRed, colDim, colReset, colReverse
 			if noColor {
-				green, red, dim, reset = "", "", "", ""
+				green, red, dim, reset, reverse = "", "", "", "", ""
 			}
 
 			fmt.Printf("verifying %s\n", dir)
@@ -47,11 +48,11 @@ func VerifyCmd() *cobra.Command {
 
 			if v.Pass {
 				fmt.Printf("\n%s PASS %s  signature valid, observed capabilities are a subset of declared\n",
-					green+"\033[7m", reset)
+					green+reverse, reset)
 				return nil
 			}
 
-			fmt.Printf("\n%s REJECTED %s\n", red+"\033[7m", reset)
+			fmt.Printf("\n%s REJECTED %s\n", red+reverse, reset)
 			for _, r := range v.Reasons {
 				fmt.Printf("  %s✗%s %s\n", red, reset, r)
 			}

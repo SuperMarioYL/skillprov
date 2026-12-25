@@ -48,13 +48,17 @@ func ManifestCmd(version string) *cobra.Command {
 				Capabilities: res.DeclaredCapabilities(),
 				SBOMRef:      manifest.SBOMFile,
 			}
-			if err := m.Write(dir); err != nil {
+			mBytes, err := m.Bytes()
+			if err != nil {
 				return fmt.Errorf("write manifest: %w", err)
 			}
-
 			bom := sbom.Build(m.Skill.Name, m.Skill.Version, version, digest.Files)
-			if err := bom.Write(dir, manifest.SBOMFile); err != nil {
+			bomBytes, err := bom.Bytes()
+			if err != nil {
 				return fmt.Errorf("write sbom: %w", err)
+			}
+			if err := commitManifestAndSBOM(dir, mBytes, bomBytes); err != nil {
+				return err
 			}
 
 			fmt.Printf("wrote %s (%d files digested)\n",
@@ -69,6 +73,41 @@ func ManifestCmd(version string) *cobra.Command {
 	c.Flags().BoolVar(&showObserved, "show-observed", true,
 		"print the statically-observed capabilities alongside the declared set")
 	return c
+}
+
+// commitManifestAndSBOM stages both artifacts as temp files and renames them
+// into place only after both writes succeeded, so a failed command leaves the
+// previously valid manifest + SBOM + signature trio intact instead of pairing a
+// new manifest with a stale SBOM or a truncated file (v0.10,
+// fix-atomic-artifact-writes).
+func commitManifestAndSBOM(dir string, mBytes, bomBytes []byte) error {
+	// A directory at either destination cannot be replaced by a rename; check
+	// before touching either target so neither is updated on this failure.
+	for _, name := range []string{manifest.ManifestFile, manifest.SBOMFile} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.IsDir() {
+			return fmt.Errorf("write %s: %s is a directory", name, filepath.Join(dir, name))
+		}
+	}
+
+	mTmp, err := manifest.StageFile(dir, mBytes, 0o644)
+	if err != nil {
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	bomTmp, err := manifest.StageFile(dir, bomBytes, 0o644)
+	if err != nil {
+		os.Remove(mTmp)
+		return fmt.Errorf("write sbom: %w", err)
+	}
+	if err := os.Rename(mTmp, filepath.Join(dir, manifest.ManifestFile)); err != nil {
+		os.Remove(mTmp)
+		os.Remove(bomTmp)
+		return fmt.Errorf("write manifest: %w", err)
+	}
+	if err := os.Rename(bomTmp, filepath.Join(dir, manifest.SBOMFile)); err != nil {
+		os.Remove(bomTmp)
+		return fmt.Errorf("write sbom: %w", err)
+	}
+	return nil
 }
 
 // printDeclaredVsObserved gives the author a quick read on whether their declared

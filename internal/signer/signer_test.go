@@ -1,6 +1,7 @@
 package signer
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -85,5 +86,74 @@ func TestRejectsUnknownScheme(t *testing.T) {
 	b := &Bundle{Scheme: "rsa"}
 	if err := b.Verify([]byte("x")); err == nil {
 		t.Errorf("unsupported scheme was accepted")
+	}
+}
+
+// v0.10 fix-atomic-artifact-writes: Bundle.Write replaces the bundle atomically
+// with no temp leftovers, and a failed write preserves the prior valid bundle.
+func TestBundleWriteAtomic(t *testing.T) {
+	dir := t.TempDir()
+	priv, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "dev.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Sign(priv, []byte("one")).Write(dir); err != nil {
+		t.Fatalf("write one: %v", err)
+	}
+	if err := Sign(priv, []byte("two")).Write(dir); err != nil {
+		t.Fatalf("write two: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != BundleFile {
+		t.Errorf("bundle write left extra files behind: %v", entries)
+	}
+	original, err := os.ReadFile(filepath.Join(dir, BundleFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+	if err := Sign(priv, []byte("three")).Write(dir); err == nil {
+		t.Fatalf("write into read-only directory unexpectedly succeeded")
+	}
+	got, err := os.ReadFile(filepath.Join(dir, BundleFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("existing bundle changed on failed write")
+	}
+}
+
+// v0.10 fix-atomic-artifact-writes: key generation writes the private key and
+// its public sidecar atomically, leaving no temp files in the key directory.
+func TestKeyFilesLeaveNoTempFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "keys")
+	keyPath := filepath.Join(dir, "dev.key")
+	if _, err := LoadOrCreateKey(keyPath); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("key directory entries = %v, want dev.key and dev.key.pub", entries)
+	}
+	names := map[string]bool{}
+	for _, e := range entries {
+		names[e.Name()] = true
+	}
+	if !names["dev.key"] || !names["dev.key.pub"] {
+		t.Errorf("unexpected key directory entries: %v", entries)
 	}
 }

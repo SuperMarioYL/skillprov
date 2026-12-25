@@ -9,7 +9,7 @@
 
 **Generate manifests, signatures and SBOMs, verify file integrity and identify statically observed undeclared capabilities.**
 
-`v0.9.0` · `Go 1.24+` · [Apache-2.0](LICENSE)
+`v0.10.0` · `Go 1.24+` · [Apache-2.0](LICENSE)
 
 [Website](https://skillprov.lei6393.com) · [Demo record](docs/demo-results.json)
 
@@ -119,6 +119,8 @@ v0.7 tightens three verified gaps: the host-allowlist comparison now covers sock
 v0.8 tightens two verified gaps: the host-allowlist comparison now covers Python's `http.client` constructor (`HTTPConnection("host", 443)` and `HTTPSConnection(...)`, including the bare call after a from-import), so switching to that API no longer evades it; and a malformed SKILL.md frontmatter is no longer silently swallowed — a frontmatter YAML error used to parse to an empty declaration set, distorting the emitted manifest and misleading the rejection message, while now both manifest and verify exit with a clear one-line error.
 
 v0.9 closes four verified scanner gaps: shell builtins such as `$HOME`/`$PATH` are no longer treated as an undeclared env capability, so an env:false skill that only reads `$HOME` is no longer falsely rejected; `|` operators and URL literals in code lines no longer produce phantom exec commands, so Python/JS lines such as `flags = a | b` or `url = "https://..."` no longer false-reject a finite exec allowlist; a markdown fence closes only on a bare delimiter line, so a line beginning with the marker plus a language name inside the block no longer ends it early and hides the remaining code; relative and home-relative shell redirects are now recorded as fs-write, so a skill declaring fs-write:false that writes a file no longer verifies green.
+
+v0.10 tightens eight verified scanner, write and verify gaps: external commands chained after `&&`, `||`, `;` and shell control keywords (including `if true; then ...; fi` and `git ... && curl ...`) are now recorded as exec, so an `exec:false` skill no longer passes; the real authority host after URL userinfo (`https://api.github.com@evil.attacker/x`) is extracted, so the host allowlist can no longer be bypassed by an allowlisted prefix; shell commands continued with a trailing backslash are joined into one logical command, so a schemeless host split across lines is captured too; an opened-but-unclosed `SKILL.md` frontmatter now returns a clear error instead of silently dropping declarations and skipping every code line; manifest, SBOM, bundle and key files are written via a sibling temp file and atomic rename, and `skillprov manifest` stages the manifest and SBOM before replacing either, preserving the previously signed artifacts on failure; the content digest and capability scan skip `.git`/`.hg`/`.svn` metadata; the composite verify Action fails closed on whitespace-only `skill-dirs`; and `verify --no-color` emits no reverse-video ANSI escape.
 
 - The public key travels in the bundle; current verification does not establish publisher identity trust. A valid signature does not establish skill safety.
 - This is static heuristic checking, not a runtime sandbox. PASS does not establish the absence of undetected behavior.

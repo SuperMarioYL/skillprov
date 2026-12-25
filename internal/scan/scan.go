@@ -11,6 +11,7 @@ package scan
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -198,8 +199,12 @@ var signatures = []signature{
 // never mistaken for a write.
 var shellOutRedirectRe = regexp.MustCompile(`(?:^|[^<>=!])(?:&|\d)?>>?\|?\s*['"]?[~./A-Za-z0-9_$-][^\s'"|;&()<>]*`)
 
-// hostRe extracts hostnames from URLs to enrich network evidence.
-var hostRe = regexp.MustCompile(`(?i)https?://([a-z0-9.\-]+)`)
+// hostRe extracts the authority hostname from URLs to enrich network evidence.
+// An optional RFC 3986 userinfo component (user[:pass]@) before the host is
+// skipped so `https://api.github.com@evil.attacker/x` records evil.attacker —
+// the host the connection actually reaches — rather than the allowlisted
+// prefix before the @ (v0.10, fix-host-userinfo-authority-extraction).
+var hostRe = regexp.MustCompile(`(?i)https?://(?:[^/\s@]*@)?([a-z0-9.\-]+)`)
 
 // schemelessHostRe captures a bare dotted hostname passed as the URL argument to
 // curl/wget when the token carries no http(s):// scheme. curl and wget implicitly
@@ -220,7 +225,7 @@ var hostRe = regexp.MustCompile(`(?i)https?://([a-z0-9.\-]+)`)
 // scheme-prefixed fixtures are unaffected. (An option that TAKES A VALUE, e.g.
 // `curl -o file host`, cannot be statically resolved across curl/wget's full
 // option surface and is left to the conservative over-detect path.)
-var schemelessHostRe = regexp.MustCompile(`(?i)\b(?:curl|wget)\b\s+(?:-{1,2}[A-Za-z][\w-]*\s+)*([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})\b`)
+var schemelessHostRe = regexp.MustCompile(`(?i)\b(?:curl|wget)\b\s+(?:-{1,2}[A-Za-z][\w-]*\s+)*(?:[^/\s@]*@)?([a-z0-9][a-z0-9.\-]*\.[a-z]{2,})\b`)
 
 // connectHostRe captures the host of a network call that carries no URL: the
 // first element of a socket connect tuple (s.connect(("evil.host", 443)),
@@ -311,6 +316,12 @@ func Scan(dir string) (*Result, error) {
 			return err
 		}
 		if e.IsDir() {
+			// VCS metadata is not skill content: scanning .git/config would
+			// invent the origin remote's host as an observed network capability
+			// (v0.10, fix-skip-vcs-metadata-in-digest-and-scan).
+			if path != dir && manifest.IsVCSMetadataDir(e.Name()) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)
@@ -342,7 +353,10 @@ func (r *Result) parseSkillMD(dir string) error {
 	if err != nil {
 		return err
 	}
-	fm := extractFrontmatter(b)
+	fm, _, err := extractFrontmatter(b)
+	if err != nil {
+		return err
+	}
 	var f skillFrontmatter
 	if len(fm) > 0 {
 		// A malformed frontmatter is an error, not "nothing declared": silently
@@ -442,23 +456,40 @@ func inferFromAllowedTools(decl map[Capability]bool, locked map[Capability]bool,
 // word "curl" in a sentence). For Markdown we therefore scan ONLY the lines
 // inside fenced ``` code blocks, and skip the leading --- frontmatter entirely.
 func (r *Result) scanFile(path, rel string) error {
-	f, err := os.Open(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
 	isMarkdown := strings.EqualFold(filepath.Ext(rel), ".md")
+	frontmatterEndLine := 0
+	if isMarkdown {
+		// Reuse the parser's frontmatter boundary instead of duplicating the
+		// detection: an opened-but-unclosed frontmatter now fails closed here
+		// too, and the declared and scanned regions can never diverge
+		// (v0.10, fix-unterminated-frontmatter-error).
+		_, endLine, err := extractFrontmatter(b)
+		if err != nil {
+			return err
+		}
+		frontmatterEndLine = endLine
+	}
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(bytes.NewReader(b))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	lineNo := 0
-	inFrontmatter := false
-	frontmatterDone := false
 	inCodeFence := false
 	fenceMarker := ""   // the delimiter that opened the open fence ("```" or "~~~")
 	fenceShell := false // whether the open fence's info string names a shell
 	shellCtx := false   // whether this file is shell source (set on line 1)
+
+	// A shell logical line continued with a trailing backslash spans several
+	// physical lines; scanning each physical line separately dropped a host or
+	// command split across the continuation (v0.10,
+	// fix-shell-line-continuation-host-capture). pending holds the joined text
+	// and the first physical line it started on, so evidence is attributed to
+	// that first line.
+	var pending *logicalLine
 
 	for sc.Scan() {
 		lineNo++
@@ -475,19 +506,10 @@ func (r *Result) scanFile(path, rel string) error {
 		}
 
 		if isMarkdown {
-			// Detect and skip a leading YAML frontmatter block.
-			if lineNo == 1 && trimmed == "---" {
-				inFrontmatter = true
+			// Skip the leading YAML frontmatter block located above.
+			if frontmatterEndLine > 0 && lineNo <= frontmatterEndLine {
 				continue
 			}
-			if inFrontmatter {
-				if trimmed == "---" {
-					inFrontmatter = false
-					frontmatterDone = true
-				}
-				continue
-			}
-			_ = frontmatterDone
 			// Toggle on fenced code blocks; only scan lines inside one. Both
 			// CommonMark fence delimiters open a block: the backtick fence
 			// (```) and the tilde fence (~~~) (v0.6, m12_markdown_tilde_fence_scan).
@@ -537,6 +559,11 @@ func (r *Result) scanFile(path, rel string) error {
 		// so this only affects real `#` comments in source files and shell
 		// blocks inside a fenced code block.
 		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "#") {
+			if pending != nil {
+				p := *pending
+				pending = nil
+				r.scanLine(rel, p.text, p.lineNo, p.snippet, true)
+			}
 			continue
 		}
 
@@ -545,94 +572,146 @@ func (r *Result) scanFile(path, rel string) error {
 			snippet = snippet[:117] + "..."
 		}
 
-		fsWriteBefore := len(r.Observed[CapFSWrite])
-		for _, sig := range signatures {
-			loc := sig.re.FindStringIndex(line)
-			if loc == nil {
+		// Join shell line continuations (a physical line ending in an unescaped
+		// backslash) into one logical line. Only shell context continues; code
+		// languages use backslash-escapes that are not shell continuations.
+		if ctx && hasLineContinuation(line) {
+			part := strings.TrimSpace(strings.TrimSuffix(line, "\\"))
+			if pending == nil {
+				pending = &logicalLine{text: part, lineNo: lineNo, snippet: snippet}
+			} else {
+				pending.text += " " + part
+			}
+			continue
+		}
+		if pending != nil {
+			p := *pending
+			pending = nil
+			if ctx {
+				p.text += " " + strings.TrimSpace(line)
+			}
+			r.scanLine(rel, p.text, p.lineNo, p.snippet, true)
+			if ctx {
 				continue
 			}
-			// A shell line whose only $VAR tokens are shell builtins (HOME, PATH,
-			// ...) reads no author-declared secret. observedEnv below drops those
-			// names from the value-level set, so recording the coarse class here
-			// would make the two layers disagree and reject an honest env:false
-			// skill that merely uses $HOME (v0.9, fix-env-class-builtin-falsepositive).
-			// A line with no captured name (bare os.environ/getenv) is NOT
-			// suppressed: it is a real env access whose name is unresolvable.
-			if sig.cap == CapEnv && onlyBuiltinEnvReads(line) {
-				continue
+		}
+
+		r.scanLine(rel, line, lineNo, snippet, ctx)
+	}
+	if pending != nil {
+		r.scanLine(rel, pending.text, pending.lineNo, pending.snippet, true)
+	}
+	return sc.Err()
+}
+
+// logicalLine is a shell command joined from physical lines split by unescaped
+// backslash-newline continuations, attributed to the line it began on.
+type logicalLine struct {
+	text    string
+	lineNo  int
+	snippet string
+}
+
+// hasLineContinuation reports whether line ends in an unescaped backslash — an
+// odd count of trailing backslashes — which continues the shell command on the
+// next physical line.
+func hasLineContinuation(line string) bool {
+	n := 0
+	for i := len(line) - 1; i >= 0 && line[i] == '\\'; i-- {
+		n++
+	}
+	return n%2 == 1
+}
+
+// scanLine applies every capability signature and extraction heuristic to one
+// logical line of rel.
+func (r *Result) scanLine(rel, line string, lineNo int, snippet string, ctx bool) {
+	fsWriteBefore := len(r.Observed[CapFSWrite])
+	for _, sig := range signatures {
+		loc := sig.re.FindStringIndex(line)
+		if loc == nil {
+			continue
+		}
+		// A shell line whose only $VAR tokens are shell builtins (HOME, PATH,
+		// ...) reads no author-declared secret. observedEnv below drops those
+		// names from the value-level set, so recording the coarse class here
+		// would make the two layers disagree and reject an honest env:false
+		// skill that merely uses $HOME (v0.9, fix-env-class-builtin-falsepositive).
+		// A line with no captured name (bare os.environ/getenv) is NOT
+		// suppressed: it is a real env access whose name is unresolvable.
+		if sig.cap == CapEnv && onlyBuiltinEnvReads(line) {
+			continue
+		}
+		r.Observed[sig.cap] = append(r.Observed[sig.cap], Evidence{
+			Capability: sig.cap,
+			File:       rel,
+			Line:       lineNo,
+			Snippet:    snippet,
+		})
+		if sig.cap == CapNet {
+			for _, h := range hostRe.FindAllStringSubmatch(line, -1) {
+				r.observedHost(h[1], rel, lineNo)
 			}
-			r.Observed[sig.cap] = append(r.Observed[sig.cap], Evidence{
-				Capability: sig.cap,
-				File:       rel,
-				Line:       lineNo,
-				Snippet:    snippet,
-			})
-			if sig.cap == CapNet {
-				for _, h := range hostRe.FindAllStringSubmatch(line, -1) {
-					r.observedHost(h[1], rel, lineNo)
-				}
-				// Also capture a schemeless curl/wget host arg (e.g. `curl evil.host`)
-				// so the host allowlist diff cannot be evaded by dropping the scheme.
-				for _, h := range schemelessHostRe.FindAllStringSubmatch(line, -1) {
-					r.observedHost(h[1], rel, lineNo)
-				}
-				// And the host of a URL-less socket connect tuple, dial address, or
-				// http.client constructor call (s.connect(("evil.host", 443)),
-				// net.Dial("tcp", "evil.host:443"), HTTPConnection("evil.host", 443)),
-				// so the allowlist cannot be evaded by switching from curl to one of
-				// those APIs (v0.7, fix-socket-dial-host-capture; v0.8,
-				// fix-httpclient-conn-host-capture).
-				for _, h := range connectHostRe.FindAllStringSubmatch(line, -1) {
-					for _, g := range h[1:] {
-						if g != "" {
-							r.observedHost(g, rel, lineNo)
-						}
+			// Also capture a schemeless curl/wget host arg (e.g. `curl evil.host`)
+			// so the host allowlist diff cannot be evaded by dropping the scheme.
+			for _, h := range schemelessHostRe.FindAllStringSubmatch(line, -1) {
+				r.observedHost(h[1], rel, lineNo)
+			}
+			// And the host of a URL-less socket connect tuple, dial address, or
+			// http.client constructor call (s.connect(("evil.host", 443)),
+			// net.Dial("tcp", "evil.host:443"), HTTPConnection("evil.host", 443)),
+			// so the allowlist cannot be evaded by switching from curl to one of
+			// those APIs (v0.7, fix-socket-dial-host-capture; v0.8,
+			// fix-httpclient-conn-host-capture).
+			for _, h := range connectHostRe.FindAllStringSubmatch(line, -1) {
+				for _, g := range h[1:] {
+					if g != "" {
+						r.observedHost(g, rel, lineNo)
 					}
 				}
 			}
-			if sig.cap == CapEnv {
-				for _, name := range envNamesIn(line) {
-					r.observedEnv(name, rel, lineNo)
-				}
+		}
+		if sig.cap == CapEnv {
+			for _, name := range envNamesIn(line) {
+				r.observedEnv(name, rel, lineNo)
 			}
 		}
+	}
 
-		// A shell output redirect to a relative or home-relative path is a real
-		// fs-write the table's absolute/$VAR signatures never see. Only shell
-		// context is checked (a comparison in Python/Go is not a redirect), and
-		// evidence is added only when no table signature already fired for this
-		// line, so `> "/tmp/x"` is reported once.
-		if ctx && len(r.Observed[CapFSWrite]) == fsWriteBefore && shellOutRedirectRe.MatchString(line) {
-			r.Observed[CapFSWrite] = append(r.Observed[CapFSWrite], Evidence{
-				Capability: CapFSWrite,
+	// A shell output redirect to a relative or home-relative path is a real
+	// fs-write the table's absolute/$VAR signatures never see. Only shell
+	// context is checked (a comparison in Python/Go is not a redirect), and
+	// evidence is added only when no table signature already fired for this
+	// line, so `> "/tmp/x"` is reported once.
+	if ctx && len(r.Observed[CapFSWrite]) == fsWriteBefore && shellOutRedirectRe.MatchString(line) {
+		r.Observed[CapFSWrite] = append(r.Observed[CapFSWrite], Evidence{
+			Capability: CapFSWrite,
+			File:       rel,
+			Line:       lineNo,
+			Snippet:    snippet,
+		})
+	}
+
+	// Exec command extraction runs once per line, independent of which class
+	// signatures fired: a bare `curl ... | sh` shell-out fires only the CapNet
+	// signature, yet it IS an exec of `curl` and `sh`. Recording it here (and
+	// registering CapExec evidence when a command is found) is what lets the
+	// value-level exec allowlist diff catch the classic `curl | sh` trick that
+	// the coarse exec signatures alone would miss. (v0.3, m7)
+	for _, cmd := range execNamesIn(line, ctx) {
+		before := len(r.observedExecHits)
+		r.observedExec(cmd, rel, lineNo)
+		// Only register class-level exec evidence when the hit was actually
+		// recorded (i.e. not a filtered builtin), so ObservedCaps stays honest.
+		if len(r.observedExecHits) > before {
+			r.Observed[CapExec] = append(r.Observed[CapExec], Evidence{
+				Capability: CapExec,
 				File:       rel,
 				Line:       lineNo,
 				Snippet:    snippet,
 			})
 		}
-
-		// Exec command extraction runs once per line, independent of which class
-		// signatures fired: a bare `curl ... | sh` shell-out fires only the CapNet
-		// signature, yet it IS an exec of `curl` and `sh`. Recording it here (and
-		// registering CapExec evidence when a command is found) is what lets the
-		// value-level exec allowlist diff catch the classic `curl | sh` trick that
-		// the coarse exec signatures alone would miss. (v0.3, m7)
-		for _, cmd := range execNamesIn(line, ctx) {
-			before := len(r.observedExecHits)
-			r.observedExec(cmd, rel, lineNo)
-			// Only register class-level exec evidence when the hit was actually
-			// recorded (i.e. not a filtered builtin), so ObservedCaps stays honest.
-			if len(r.observedExecHits) > before {
-				r.Observed[CapExec] = append(r.Observed[CapExec], Evidence{
-					Capability: CapExec,
-					File:       rel,
-					Line:       lineNo,
-					Snippet:    snippet,
-				})
-			}
-		}
 	}
-	return sc.Err()
 }
 
 func (r *Result) observedHost(h, file string, line int) {
@@ -728,7 +807,62 @@ func execNamesIn(line string, shellCtx bool) []string {
 	if loc := shellCmdLeadRe.FindStringSubmatch(line); loc != nil && looksShelly(line, shellCtx) {
 		add(loc[1])
 	}
+	// 5) shell commands chained after a mid-line control operator or keyword:
+	//    `echo starting && curl ...`, `echo starting; curl ...`,
+	//    `if true; then curl ...; fi` and `git ... && curl ...` each run a
+	//    command the line-leading rule never sees. Split shell lines on `&&`,
+	//    `||` and `;`, strip leading control keywords (then, do, else, elif, if,
+	//    while, until, !) and run the same leading-command extraction on every
+	//    segment. Non-shell code keeps its operators untouched so the v0.9
+	//    phantom-command fix is not regressed (v0.10,
+	//    fix-exec-after-shell-control-operator).
+	if shellCtx {
+		for _, seg := range shellCmdSepRe.Split(line, -1) {
+			seg = stripShellControlPrefix(seg)
+			if seg == "" {
+				continue
+			}
+			if loc := shellCmdLeadRe.FindStringSubmatch(seg); loc != nil && looksShelly(seg, true) {
+				add(loc[1])
+			}
+		}
+	}
 	return out
+}
+
+// shellCmdSepRe splits a shell logical line on the command separators that can
+// introduce a new command mid-line. Quoted separators are not special-cased —
+// the scanner over-detects rather than risk missing a real chained shell-out
+// (v0.10, fix-exec-after-shell-control-operator).
+var shellCmdSepRe = regexp.MustCompile(`&&|\|\||;`)
+
+// shellControlPrefixKeywords are shell control keywords that can precede a
+// command at the start of a segment produced by shellCmdSepRe.
+var shellControlPrefixKeywords = []string{"then", "do", "else", "elif", "if", "while", "until"}
+
+// stripShellControlPrefix removes leading shell control keywords (and a
+// negation `!`) from a command segment so the command word behind them can be
+// extracted. It only strips a keyword delimited by whitespace, so a command
+// like `ifconfig` is left intact.
+func stripShellControlPrefix(seg string) string {
+	s := strings.TrimSpace(seg)
+	for {
+		changed := false
+		for _, kw := range shellControlPrefixKeywords {
+			if strings.HasPrefix(s, kw) && len(s) > len(kw) && (s[len(kw)] == ' ' || s[len(kw)] == '\t') {
+				s = strings.TrimSpace(s[len(kw):])
+				changed = true
+				break
+			}
+		}
+		if !changed && strings.HasPrefix(s, "!") {
+			s = strings.TrimSpace(s[1:])
+			changed = true
+		}
+		if !changed {
+			return s
+		}
+	}
 }
 
 // leadingToken returns the first whitespace-delimited token of s (the command word
@@ -1029,18 +1163,27 @@ func (r *Result) ObservedCaps() []Capability {
 	return out
 }
 
-// extractFrontmatter returns the bytes between the leading --- fences, or nil.
-func extractFrontmatter(b []byte) []byte {
-	s := string(b)
-	s = strings.TrimPrefix(s, "\uFEFF") // strip UTF-8 BOM if present
-	if !strings.HasPrefix(s, "---") {
-		return nil
+// extractFrontmatter returns the YAML frontmatter block between a leading `---`
+// line and its closing `---` line, the 1-based line number of that closing line
+// (0 when the file has no frontmatter), and an error when the file opens a
+// frontmatter block that is never closed.
+//
+// A closing delimiter must be a line equal to `---` (a trailing \r is
+// tolerated), and an opening `---` with no closing line is an error rather than
+// "nothing declared": treating it as absent silently wiped the author's
+// declarations and made the scanner skip every remaining line, so manifest and
+// verify could PASS a skill declaring net/exec false while running fenced code
+// (v0.10, fix-unterminated-frontmatter-error).
+func extractFrontmatter(b []byte) ([]byte, int, error) {
+	s := strings.TrimPrefix(string(b), "\uFEFF") // strip UTF-8 BOM if present
+	lines := strings.Split(s, "\n")
+	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
+		return nil, 0, nil
 	}
-	rest := s[3:]
-	// Find the closing fence at the start of a line.
-	idx := strings.Index(rest, "\n---")
-	if idx < 0 {
-		return nil
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimRight(lines[i], "\r") == "---" {
+			return []byte(strings.Join(lines[1:i], "\n")), i + 1, nil
+		}
 	}
-	return []byte(rest[:idx])
+	return nil, 0, fmt.Errorf("SKILL.md frontmatter: missing closing ---")
 }

@@ -1,10 +1,12 @@
 package manifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -234,5 +236,110 @@ func validateObject(t *testing.T, path string, doc, schema map[string]any) {
 				validateObject(t, path+"."+k, child, ps)
 			}
 		}
+	}
+}
+
+// v0.10 fix-skip-vcs-metadata-in-digest-and-scan: VCS metadata directories are
+// not skill content and must not be hashed into the content lock, while
+// ordinary nested files (including non-VCS dotfiles) are still digested.
+func TestDigestDirSkipsVCSMetadata(t *testing.T) {
+	dir := copyTestSkill(t, "clean-skill")
+	write := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(".git", "config"), "[remote \"origin\"]\n\turl = https://github.com/example/weather-skill.git\n")
+	write(filepath.Join(".git", "HEAD"), "ref: refs/heads/main\n")
+	write(filepath.Join(".git", "index"), "index-bytes")
+	write(filepath.Join(".hg", "hgrc"), "[paths]\ndefault = https://hg.example.com/x\n")
+	write(filepath.Join(".svn", "entries"), "svn-entries")
+	write(filepath.Join("scripts", ".hidden-note"), "keep me")
+
+	d, err := DigestDir(dir)
+	if err != nil {
+		t.Fatalf("DigestDir: %v", err)
+	}
+	for p := range d.Files {
+		for _, prefix := range []string{".git/", ".hg/", ".svn/"} {
+			if strings.HasPrefix(p, prefix) {
+				t.Errorf("VCS metadata path %q must not be digested", p)
+			}
+		}
+	}
+	if _, ok := d.Files["scripts/.hidden-note"]; !ok {
+		t.Errorf("ordinary nested dotfile scripts/.hidden-note must still be digested")
+	}
+	if _, ok := d.Files["SKILL.md"]; !ok {
+		t.Errorf("SKILL.md must still be digested")
+	}
+}
+
+// v0.10 fix-atomic-artifact-writes: WriteFileAtomic must leave an existing
+// valid file byte-identical when the write cannot complete, and leave no temp
+// file behind. Before the fix os.WriteFile truncated the destination first.
+func TestWriteFileAtomicPreservesExistingOnFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to read-only directories")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, ManifestFile)
+	original := []byte("{\"keep\":true}\n")
+	if err := os.WriteFile(target, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o755) })
+
+	if err := WriteFileAtomic(target, []byte("{\"new\":true}\n"), 0o644); err == nil {
+		t.Fatalf("WriteFileAtomic into a read-only directory unexpectedly succeeded")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read preserved file: %v", err)
+	}
+	if !bytes.Equal(got, original) {
+		t.Errorf("existing file changed on failed write: got %q, want %q", got, original)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != ManifestFile {
+		t.Errorf("failed write left extra files behind: %v", entries)
+	}
+}
+
+// A successful atomic write replaces the content completely and leaves no temp
+// file in the directory.
+func TestWriteFileAtomicReplacesCleanly(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, ManifestFile)
+	if err := WriteFileAtomic(target, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(target, []byte("second\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "second\n" {
+		t.Errorf("content = %q, want second", got)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != ManifestFile {
+		t.Errorf("atomic write left extra files behind: %v", entries)
 	}
 }

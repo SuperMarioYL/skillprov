@@ -87,11 +87,16 @@ runs:
       run: |
         set -uo pipefail
 
+        # Treat any whitespace-only list (spaces, newlines, tabs) as empty so the
+        # guard fails closed instead of letting the word-split loop run zero times
+        # and exit 0 without verifying anything.
+        has_dirs() { [ -n "$(printf '%s' "$1" | tr -d '[:space:]')" ]; }
+
         dirs="${SKILL_DIRS}"
-        if [ -z "${dirs// }" ]; then
+        if ! has_dirs "${dirs}"; then
           dirs="${SKILL_DIR}"
         fi
-        if [ -z "${dirs// }" ]; then
+        if ! has_dirs "${dirs}"; then
           echo "::error::provide skill-dir or skill-dirs" >&2
           exit 1
         fi

@@ -91,13 +91,24 @@ func (m *CapabilityManifest) Canonical() ([]byte, error) {
 	return json.Marshal(m)
 }
 
-// Write serializes the manifest to capability-manifest.json inside dir.
-func (m *CapabilityManifest) Write(dir string) error {
+// Bytes returns the indented JSON encoding Write emits, with a trailing newline.
+func (m *CapabilityManifest) Bytes() ([]byte, error) {
 	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// Write serializes the manifest atomically to capability-manifest.json inside dir.
+// A failed write leaves any previously valid manifest byte-identical
+// (v0.10, fix-atomic-artifact-writes).
+func (m *CapabilityManifest) Write(dir string) error {
+	b, err := m.Bytes()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, ManifestFile), append(b, '\n'), 0o644)
+	return WriteFileAtomic(filepath.Join(dir, ManifestFile), b, 0o644)
 }
 
 // Load reads capability-manifest.json from dir.
@@ -132,9 +143,72 @@ func (n *Network) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// StageFile writes data to a new sibling temp file in dir, flushes it to disk,
+// closes it, sets perm and returns the temp path. It never touches any existing
+// destination, so a caller can stage several files and rename them into place
+// only after every write succeeded (v0.10, fix-atomic-artifact-writes). The
+// caller owns the temp file and must rename or remove it.
+func StageFile(dir string, data []byte, perm fs.FileMode) (string, error) {
+	f, err := os.CreateTemp(dir, ".skillprov-tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	fail := func(err error) (string, error) {
+		f.Close()
+		os.Remove(tmp)
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	if err := os.Chmod(tmp, perm); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// WriteFileAtomic writes data to path by staging a sibling temp file and
+// renaming it over path. A failure before the rename leaves an existing file at
+// path byte-identical, unlike os.WriteFile which truncates the destination
+// first (v0.10, fix-atomic-artifact-writes).
+func WriteFileAtomic(path string, data []byte, perm fs.FileMode) error {
+	tmp, err := StageFile(filepath.Dir(path), data, perm)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// IsVCSMetadataDir reports whether name is a version-control metadata directory
+// that is not part of a skill's content. Both the content-lock digest and the
+// capability scanner skip these directories so a git-hosted skill never invents
+// its remote host from .git/config and verifies consistently across clones
+// (v0.10, fix-skip-vcs-metadata-in-digest-and-scan).
+func IsVCSMetadataDir(name string) bool {
+	switch name {
+	case ".git", ".hg", ".svn":
+		return true
+	}
+	return false
+}
+
 // DigestDir computes a sha256 digest for every regular file under dir, skipping
-// the artifacts skillprov itself emits (manifest, SBOM, signature bundle). Paths
-// are stored relative to dir with forward slashes for cross-platform stability.
+// the artifacts skillprov itself emits (manifest, SBOM, signature bundle) and
+// VCS metadata directories. Paths are stored relative to dir with forward
+// slashes for cross-platform stability.
 func DigestDir(dir string) (Digest, error) {
 	d := Digest{Algo: "sha256", Files: map[string]string{}}
 	err := filepath.WalkDir(dir, func(path string, e fs.DirEntry, err error) error {
@@ -142,6 +216,12 @@ func DigestDir(dir string) (Digest, error) {
 			return err
 		}
 		if e.IsDir() {
+			// VCS state changes on every clone/commit and is not skill content;
+			// hashing it broke the content lock on identical skill bytes
+			// (v0.10, fix-skip-vcs-metadata-in-digest-and-scan).
+			if path != dir && IsVCSMetadataDir(e.Name()) {
+				return fs.SkipDir
+			}
 			return nil
 		}
 		rel, err := filepath.Rel(dir, path)
